@@ -94,6 +94,28 @@ jobs:
         run: |
           echo "version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' App/Info.plist)" >> "$GITHUB_OUTPUT"
 
+      # 源码仓库不含配件认证身份（证书/私钥），但本机 CarPlay 必须有它。
+      # 把官方 IPA 里的 certificate.p7b / leaf.cer / private.x963 以 base64 存成 Secrets，
+      # 这里解码到 App/BundledIdentity/，随后由 generate_project.py 打进 app bundle 根目录，
+      # 装好后无需再导入（与公开 IPA 的做法一致）。
+      - name: Stage bundled MFi identity (optional)
+        env:
+          MFI_P7B: ${{ secrets.MFI_CERTIFICATE_P7B_BASE64 }}
+          MFI_CER: ${{ secrets.MFI_LEAF_CER_BASE64 }}
+          MFI_X963: ${{ secrets.MFI_PRIVATE_X963_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MFI_P7B}" ] || [ -z "${MFI_CER}" ] || [ -z "${MFI_X963}" ]; then
+            echo "未配置 MFi 身份 Secrets：产物不含认证身份，装好后本机 CarPlay 会提示导入身份"
+            exit 0
+          fi
+          mkdir -p App/BundledIdentity
+          echo -n "$MFI_P7B"  | tr -d '\r\n\t ' | base64 -D > App/BundledIdentity/certificate.p7b
+          echo -n "$MFI_CER"  | tr -d '\r\n\t ' | base64 -D > App/BundledIdentity/leaf.cer
+          echo -n "$MFI_X963" | tr -d '\r\n\t ' | base64 -D > App/BundledIdentity/private.x963
+          ls -l App/BundledIdentity
+          echo "认证身份已就绪，将随 app bundle 一起打包（该产物内含私钥，不要公开发布）"
+
       # 源码构建的官方流程：工程由脚本生成，先重生成再编译，避免索引与实际文件不一致。
       - name: Generate Xcode project
         run: |
@@ -210,6 +232,23 @@ jobs:
           cp "$RUNNER_TEMP/profile.mobileprovision" \
             "$HOME/Library/MobileDevice/Provisioning Profiles/"
           echo "PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
+
+      - name: Stage bundled MFi identity (optional)
+        env:
+          MFI_P7B: ${{ secrets.MFI_CERTIFICATE_P7B_BASE64 }}
+          MFI_CER: ${{ secrets.MFI_LEAF_CER_BASE64 }}
+          MFI_X963: ${{ secrets.MFI_PRIVATE_X963_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MFI_P7B}" ] || [ -z "${MFI_CER}" ] || [ -z "${MFI_X963}" ]; then
+            echo "未配置 MFi 身份 Secrets：签名产物同样不含认证身份"
+            exit 0
+          fi
+          mkdir -p App/BundledIdentity
+          echo -n "$MFI_P7B"  | tr -d '\r\n\t ' | base64 -D > App/BundledIdentity/certificate.p7b
+          echo -n "$MFI_CER"  | tr -d '\r\n\t ' | base64 -D > App/BundledIdentity/leaf.cer
+          echo -n "$MFI_X963" | tr -d '\r\n\t ' | base64 -D > App/BundledIdentity/private.x963
+          ls -l App/BundledIdentity
 
       - name: Generate Xcode project
         run: python3 Tools/generate_project.py
