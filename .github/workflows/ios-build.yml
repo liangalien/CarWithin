@@ -1,0 +1,332 @@
+name: Build iOS
+
+# 在 GitHub 托管的 macOS runner 上编译 CarWithin（TDSCarKit）。
+#
+# 默认（未配置证书 Secrets）只做「编译 + 未签名 IPA」，产物在 Actions 页面的 Artifacts 里下载，
+# 安装时用自签工具（Sideloadly / AltStore / TrollStore / ESign 等）重签。
+#
+# 若要产出可直接安装的签名 IPA，在仓库 Settings → Secrets and variables → Actions 里配置：
+#   BUILD_CERTIFICATE_BASE64   .p12 证书的 base64 文本
+#   P12_PASSWORD               导出 .p12 时设置的密码
+#   PROVISIONING_PROFILE_BASE64 .mobileprovision 的 base64 文本
+#                              （App ID 必须匹配下面 BUNDLE_ID，或写入仓库变量 TDS_BUNDLE_ID）
+#   DEVELOPMENT_TEAM           Apple Developer Team ID（10 位）
+# 然后手动触发时把 export_method 选成 development / ad-hoc / app-store-connect 即可；
+# push v* 标签时也会自动走签名导出（前提是 Secrets 齐全）。
+#
+# 可选仓库变量：TDS_BUNDLE_ID（默认 com.hanlinzhou.SameDeviceCarPlayPoC）。
+#
+# Windows 下生成 base64：
+#   [Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.p12")) | Set-Clipboard
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      export_method:
+        description: '导出方式：none = 只编译未签名 IPA；其余需要先配置证书 Secrets'
+        type: choice
+        default: none
+        options:
+          - none
+          - development
+          - ad-hoc
+          - app-store-connect
+      build_number:
+        description: '本次构建的 CFBundleVersion（留空沿用 App/Info.plist 里的值）'
+        type: string
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  PROJECT: TDSCarKit.xcodeproj
+  SCHEME: TDSCarKit
+  APP_NAME: TDSCarKit
+
+jobs:
+  # 判断签名 Secrets 是否齐全：job 级 if 不允许直接引用 secrets，先转成 output。
+  meta:
+    name: Check signing secrets
+    runs-on: ubuntu-latest
+    outputs:
+      signed: ${{ steps.detect.outputs.signed }}
+    steps:
+      - name: Detect
+        id: detect
+        env:
+          CERT: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          PROFILE: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+          TEAM: ${{ secrets.DEVELOPMENT_TEAM }}
+        run: |
+          if [ -n "$CERT" ] && [ -n "$PROFILE" ] && [ -n "$TEAM" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "签名 Secrets 齐全，可产出已签名 IPA"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "未配置签名 Secrets，只产出未签名 IPA"
+          fi
+
+  build-unsigned:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          python3 --version
+          sw_vers
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' App/Info.plist
+
+      - name: Read version
+        id: version
+        run: |
+          echo "version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' App/Info.plist)" >> "$GITHUB_OUTPUT"
+
+      # 源码构建的官方流程：工程由脚本生成，先重生成再编译，避免索引与实际文件不一致。
+      - name: Generate Xcode project
+        run: |
+          python3 Tools/generate_project.py
+          git status --short || true
+
+      - name: Override build number
+        env:
+          BUILD_NUMBER_INPUT: ${{ inputs.build_number }}
+        run: |
+          if [ -n "${BUILD_NUMBER_INPUT}" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER_INPUT}" App/Info.plist
+            echo "CFBundleVersion → ${BUILD_NUMBER_INPUT}"
+          else
+            echo "沿用 App/Info.plist 的 CFBundleVersion"
+          fi
+
+      # 不签名编译：不需要开发者账号，产物交给自签工具重签。
+      - name: Build
+        run: |
+          xcodebuild -list -project "$PROJECT"
+          xcodebuild \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/source \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/source/Build/Products/Release-iphoneos/$APP_NAME.app"
+          if [ ! -d "$APP" ]; then
+            echo "未找到产物：$APP"
+            ls -R build/source/Build/Products || true
+            exit 1
+          fi
+          IPA="CarWithin-${{ steps.version.outputs.version }}-unsigned.ipa"
+          rm -rf Payload "$IPA"
+          mkdir Payload
+          cp -R "$APP" Payload/
+          # 清掉可能残留的签名，交给自签工具重签
+          rm -rf "Payload/$APP_NAME.app/_CodeSignature" "Payload/$APP_NAME.app/SC_Info"
+          zip -qry "$IPA" Payload
+          ls -lh "$IPA"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-unsigned-ipa
+          path: CarWithin-*-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+  build-signed:
+    name: Build signed IPA
+    needs: [meta]
+    # 只有 Secrets 齐全，且「手动触发没选 none」或「push v* 标签」时才跑
+    if: >-
+      needs.meta.outputs.signed == 'true' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.export_method != 'none') ||
+       startsWith(github.ref, 'refs/tags/v'))
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      TDS_BUNDLE_ID: ${{ vars.TDS_BUNDLE_ID }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve export method
+        id: cfg
+        env:
+          INPUT_METHOD: ${{ inputs.export_method }}
+        run: |
+          if [ -n "${INPUT_METHOD}" ] && [ "${INPUT_METHOD}" != "none" ]; then
+            METHOD="$INPUT_METHOD"
+          else
+            METHOD="ad-hoc"
+          fi
+          echo "method=$METHOD" >> "$GITHUB_OUTPUT"
+          echo "导出方式：$METHOD"
+
+      - name: Import certificate and provisioning profile
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+
+          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 -D > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" \
+            -A -t cert -f pkcs12
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+
+          echo -n "$PROVISIONING_PROFILE_BASE64" | base64 -D > "$RUNNER_TEMP/profile.mobileprovision"
+          security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          PROFILE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")"
+          echo "描述文件：$PROFILE_NAME"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$RUNNER_TEMP/profile.mobileprovision" \
+            "$HOME/Library/MobileDevice/Provisioning Profiles/"
+          echo "PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
+
+      - name: Generate Xcode project
+        run: python3 Tools/generate_project.py
+
+      - name: Override build number
+        env:
+          BUILD_NUMBER_INPUT: ${{ inputs.build_number }}
+        run: |
+          if [ -n "${BUILD_NUMBER_INPUT}" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER_INPUT}" App/Info.plist
+            echo "CFBundleVersion → ${BUILD_NUMBER_INPUT}"
+          fi
+
+      - name: Write ExportOptions.plist
+        env:
+          EXPORT_METHOD: ${{ steps.cfg.outputs.method }}
+          DEVELOPMENT_TEAM: ${{ secrets.DEVELOPMENT_TEAM }}
+        run: |
+          set -euo pipefail
+          BUNDLE_ID="${TDS_BUNDLE_ID:-com.hanlinzhou.SameDeviceCarPlayPoC}"
+          echo "BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
+          mkdir -p build/signed
+          cat > build/signed/ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>teamID</key>
+            <string>${DEVELOPMENT_TEAM}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${BUNDLE_ID}</key>
+              <string>${PROFILE_NAME}</string>
+            </dict>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>uploadSymbols</key>
+            <false/>
+          </dict>
+          </plist>
+          PLIST
+
+      - name: Archive
+        env:
+          DEVELOPMENT_TEAM: ${{ secrets.DEVELOPMENT_TEAM }}
+          EXPORT_METHOD: ${{ steps.cfg.outputs.method }}
+        run: |
+          set -euo pipefail
+          if [ "$EXPORT_METHOD" = "app-store-connect" ]; then
+            IDENTITY="Apple Distribution"
+          else
+            IDENTITY="Apple Development"
+          fi
+          xcodebuild archive \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/CarWithin.xcarchive" \
+            -derivedDataPath build/signed \
+            DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="$IDENTITY" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME"
+
+      - name: Export IPA
+        run: |
+          set -euo pipefail
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' App/Info.plist)"
+          rm -rf build/signed/export
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/CarWithin.xcarchive" \
+            -exportPath build/signed/export \
+            -exportOptionsPlist build/signed/ExportOptions.plist
+          ls -lh build/signed/export
+          IPA="$(find build/signed/export -maxdepth 1 -name '*.ipa' | head -n 1)"
+          if [ -z "$IPA" ]; then
+            echo "导出目录里没有 ipa"
+            exit 1
+          fi
+          cp "$IPA" "CarWithin-${VERSION}-signed.ipa"
+          ls -lh CarWithin-*-signed.ipa
+
+      - name: Upload signed IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-signed-ipa
+          path: CarWithin-*-signed.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Attach IPAs to GitHub Release
+    needs: [build-unsigned, build-signed]
+    # 标签构建：未签名 IPA 成功就发布；签名 IPA 有就一起附上。
+    if: >-
+      !cancelled() && startsWith(github.ref, 'refs/tags/v') &&
+      needs.build-unsigned.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: '*ipa'
+          merge-multiple: true
+
+      - name: List
+        run: ls -lh dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.ipa
+          generate_release_notes: true
