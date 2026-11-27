@@ -148,6 +148,20 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
+      # 编译完立刻确认身份有没有真的进包：缺失时用 warning 注解，Actions 页面能直接看到。
+      - name: Check bundled MFi identity
+        run: |
+          APP="build/source/Build/Products/Release-iphoneos/$APP_NAME.app"
+          MISSING=""
+          for f in certificate.p7b leaf.cer private.x963; do
+            [ -f "$APP/$f" ] || MISSING="$MISSING $f"
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::warning::app bundle 缺少 MFi 身份（$MISSING）——装好后本机 CarPlay 会提示导入身份"
+          else
+            echo "app bundle 已包含 MFi 身份：certificate.p7b / leaf.cer / private.x963"
+          fi
+
       - name: Package unsigned IPA
         run: |
           set -euo pipefail
@@ -318,6 +332,19 @@ jobs:
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY="$IDENTITY" \
             PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME"
+
+      - name: Check bundled MFi identity
+        run: |
+          APP="$RUNNER_TEMP/CarWithin.xcarchive/Products/Applications/$APP_NAME.app"
+          MISSING=""
+          for f in certificate.p7b leaf.cer private.x963; do
+            [ -f "$APP/$f" ] || MISSING="$MISSING $f"
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::warning::签名产物缺少 MFi 身份（$MISSING）"
+          else
+            echo "签名产物已包含 MFi 身份"
+          fi
 
       - name: Export IPA
         run: |
