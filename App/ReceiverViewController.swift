@@ -87,7 +87,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var networkRestartCount = 0
     private var localStartupID: UUID?
     private let aspectRatioControl = ChoiceMenu(items: [CWL("预设比例")] + ReceiverConfiguration.aspectRatios.map(\.title))
-    private let resolutionControl = ChoiceMenu(items: ReceiverConfiguration.resolutions.map { "\($0.label)（\($0.width)×\($0.height)）" })
+    private let resolutionControl = ChoiceMenu(items: ReceiverConfiguration.resolutions.map(\.title))
     private let frameRateControl = ChoiceMenu(items: [CWL("自动"), "30 FPS", "60 FPS"])
     private let codecControl = ChoiceMenu(items: [CWL("自动"), "H.264", "H.265"])
     /// 0 = follow the head unit's screen, 1 = the fixed resolution.

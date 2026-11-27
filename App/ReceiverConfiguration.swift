@@ -66,14 +66,23 @@ struct ReceiverConfiguration {
         var title: String { [CWL("跟随系统"), CWL("白天"), CWL("夜间")][rawValue] }
     }
 
-    struct Resolution { let label: String; let width: Int; let height: Int }
+    struct Resolution {
+        let label: String
+        let width: Int
+        let height: Int
+        /// "720P（1280×720）"; a size that is its own label just reads "1024×600".
+        var title: String { label.isEmpty ? "\(width)×\(height)" : "\(label)（\(width)×\(height)）" }
+    }
     /// Offered display sizes, landscape. Index order matches the settings control.
+    /// New tiers are appended so a saved `displayResolutionIndex` keeps pointing at the same size.
     static let resolutions = [
         Resolution(label: "480P", width: 800, height: 480),
         Resolution(label: "720P", width: 1280, height: 720),
         Resolution(label: "1080P", width: 1920, height: 1080),
         Resolution(label: "2K", width: 2560, height: 1440),
-        Resolution(label: "4K", width: 3840, height: 2160)
+        Resolution(label: "4K", width: 3840, height: 2160),
+        // 8 寸仪表常见尺寸：选「固定尺寸」且不预设比例时就是点对点 1024×600。
+        Resolution(label: "", width: 1024, height: 600)
     ]
     static let defaultResolutionIndex = 1
 
